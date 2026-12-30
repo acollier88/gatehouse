@@ -145,9 +145,27 @@ resolution of the existing ancestor (`gatehouse_proto::contain`).
 
 ### S11 — Broker children were unbounded; env passthrough requester-chosen — FIXED (same branch, issue #10)
 
-`[exec] timeout_secs` (process-group kill on Unix, exit 124),
-`[exec] max_output_bytes` (truncation marker), `[exec] env_passthrough`
-(request narrowed before digesting; summary lists passed names).
+`[exec] timeout_secs` (process-group kill on Unix, job-object kill on
+Windows, exit 124), `[exec] max_output_bytes` (truncation marker),
+`[exec] env_passthrough` (request narrowed before digesting; summary lists
+passed names).
+
+### S12 — Review follow-ups on the hardening branch — FIXED (same branch)
+
+- Existing installs kept the pre-hardening `policy.toml` because the daemon
+  only wrote a default when the file was missing. An unmodified old default
+  is now migrated on startup (backup `policy.toml.pre-hardening`); a
+  customised file is kept and stale allow rules are warned about.
+- Default `[exec] path` no longer includes `/usr/local/bin` or
+  `/opt/homebrew/bin`. Group- or world-writable entries are ignored.
+- Session grants no longer lift a broker-executed request that is `ask`
+  only because an `advisory_only` allow rule was skipped (`git status*`).
+- Windows: default trusted path includes System32, WindowsPowerShell and
+  Git for Windows under Program Files; timeouts kill the job object;
+  execution tests run on Windows.
+- Grant globs reject `{`/`}` in the program token; grants do not match an
+  argv with a whitespace-containing argument; `path_prefix` compares
+  case-insensitively on Windows and macOS.
 
 ## 2. Correctness findings (fixed in PR #3's hardening commits)
 

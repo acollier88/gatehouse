@@ -161,7 +161,19 @@ fn policy_test(argv: Vec<String>) -> anyhow::Result<ExitCode> {
     use gatehouse_proto::Policy;
     let path = paths::policy_path();
     let policy = if path.exists() {
-        Policy::load(&path)?
+        let text = std::fs::read_to_string(&path)?;
+        if gatehouse_proto::policy::is_pre_hardening_default(&text) {
+            eprintln!(
+                "warning: {} is the unmodified pre-hardening default; start \
+                 gatehoused to migrate it, or replace it with the current default",
+                path.display()
+            );
+        }
+        let policy = Policy::load(&path)?;
+        for w in gatehouse_proto::policy::stale_allow_rule_warnings(&policy) {
+            eprintln!("warning: {w}");
+        }
+        policy
     } else {
         toml::from_str(gatehouse_proto::policy::DEFAULT_POLICY).context("parse default policy")?
     };

@@ -18,8 +18,9 @@
 //! What this does not cover: a component that does not exist at check time
 //! can be created (as a symlink) before the write happens — a TOCTOU window
 //! inherent to checking a path the broker does not itself open. Hard links
-//! are not detected. Case-insensitive filesystems are compared
-//! case-sensitively, which fails safe for strict checks only.
+//! are not detected. On Windows and macOS, path components are compared
+//! case-insensitively so a differently-cased spelling of a `path_prefix`
+//! still matches; on Linux the comparison is case-sensitive.
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -68,17 +69,39 @@ fn resolve_existing(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Prefix check that is case-insensitive on Windows and macOS.
+fn path_starts_with(path: &Path, root: &Path) -> bool {
+    let mut path_comps = path.components();
+    for rc in root.components() {
+        match path_comps.next() {
+            Some(pc) if components_equal(pc, rc) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
 /// Is `path` certainly inside `root`? See the module docs.
 pub fn within_strict(path: &str, root: &str) -> bool {
     let (path, root) = (Path::new(path), Path::new(root));
     let (Some(lp), Some(lr)) = (normalize_lexical(path), normalize_lexical(root)) else {
         return false;
     };
-    if !lp.starts_with(&lr) {
+    if !path_starts_with(&lp, &lr) {
         return false;
     }
     match (resolve_existing(path), resolve_existing(root)) {
-        (Some(rp), Some(rr)) => rp.starts_with(rr),
+        (Some(rp), Some(rr)) => path_starts_with(&rp, &rr),
         _ => false,
     }
 }
@@ -94,11 +117,11 @@ pub fn within_loose(path: &str, root: &str) -> bool {
     let Some(lp) = normalize_lexical(p) else {
         return true;
     };
-    if lp.starts_with(&lr) {
+    if path_starts_with(&lp, &lr) {
         return true;
     }
     match (resolve_existing(p), resolve_existing(r)) {
-        (Some(rp), Some(rr)) => rp.starts_with(rr),
+        (Some(rp), Some(rr)) => path_starts_with(&rp, &rr),
         _ => false,
     }
 }
@@ -193,6 +216,28 @@ pub(crate) mod tests {
 
         // Restrictive rules on the outside dir still see through the link.
         assert!(within_loose(&p("link/secret"), out.to_str().unwrap()));
+    }
+
+    /// On a case-insensitive volume a deny prefix must still match a
+    /// differently-cased spelling; on a case-sensitive volume the two
+    /// paths are different locations and must not match.
+    #[test]
+    fn case_variants_follow_the_filesystem() {
+        let parent = tempdir("case");
+        let root = parent.join("SecretRoot");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("key"), b"x").unwrap();
+        let variant = parent.join("secretroot").join("key");
+        let insensitive = variant.exists();
+        let root_s = root.to_str().unwrap();
+        let var_s = variant.to_str().unwrap();
+        if insensitive {
+            assert!(within_loose(var_s, root_s), "{var_s} vs {root_s}");
+            assert!(within_strict(var_s, root_s), "{var_s} vs {root_s}");
+        } else {
+            assert!(!within_loose(var_s, root_s), "{var_s} vs {root_s}");
+            assert!(!within_strict(var_s, root_s), "{var_s} vs {root_s}");
+        }
     }
 
     fn tempdir(tag: &str) -> PathBuf {

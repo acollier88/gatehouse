@@ -51,12 +51,15 @@ workspace = []
 # [exec]
 # Trusted directories for bare program names, and the PATH children get.
 # The daemon's own PATH is never used. Default: /usr/bin /bin /usr/sbin
-# /sbin /usr/local/bin (+ /opt/homebrew/bin on macOS; System32 on Windows).
-# Add e.g. "~/.cargo/bin" if you want approved `cargo` runs to work. Only
-# list directories the agent cannot write to.
-# path = ["/usr/bin", "/bin", "/usr/local/bin"]
-# Kill a child (and on Unix its process group) after this long; the
-# requester sees exit code 124. Default 600.
+# /sbin (Windows: System32, WindowsPowerShell, and Git for Windows under
+# Program Files). /usr/local/bin and /opt/homebrew/bin are *not* defaults:
+# they are typically user-writable, so an agent could plant a binary there.
+# Group- or world-writable entries are ignored. Add e.g. "~/.cargo/bin" or
+# "/opt/homebrew/bin" if you want those tools and accept that anyone who
+# can write the directory can plant a program the allow tier will run.
+# path = ["/usr/bin", "/bin"]
+# Kill a child (and its descendants: Unix process group, Windows job
+# object) after this long; the requester sees exit code 124. Default 600.
 # timeout_secs = 600
 # Combined stdout+stderr bytes streamed back; the rest is discarded and a
 # truncation marker is sent on stderr. Default 16 MiB.

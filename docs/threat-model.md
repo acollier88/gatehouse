@@ -125,8 +125,12 @@ requests and create session grants. What that does and does not buy:
 
 - **Session grants lift `ask` only.** A grant never lifts `ask_strong` or
   `deny`, and its glob must start with a literal program name (`*`, `* *`,
-  `n*` are refused). `gate grant "*"` therefore cannot stand in for the
-  passkey.
+  `n*`, `{git,sudo}` are refused). `gate grant "*"` therefore cannot stand
+  in for the passkey. A grant also cannot override `advisory_only`: if a
+  request would be allowed for a hook but asks when the broker would run
+  it, `gate grant "git status*"` still leaves the broker-run form asking.
+  Grant matching refuses an argv in which any argument contains whitespace,
+  so a single argument cannot impersonate several.
 - **Ask-strong via ctl** is refused while any passkey is enrolled (checked
   in `ctl.rs` and again before release in `server.rs`). With *no* passkey
   enrolled it is the documented fallback; the audit entry is recorded with
@@ -138,10 +142,14 @@ an allow rule must not be a code-execution or file-exfiltration primitive:
 
 - An `allow` rule's `argv0` matches only a bare name or an absolute path to
   the same file in a trusted `[exec] path` directory (a fixed system list by
-  default, never the daemon's inherited `PATH`). `./ls` or `/tmp/x/ls` fall
-  through to a stricter tier. Restrictive rules still match by basename.
-  The broker executes the trusted resolution of a bare name and gives the
-  child that trusted path as `PATH`.
+  default, never the daemon's inherited `PATH`). The default list is
+  `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` on Unix, and System32 plus
+  machine-wide Git for Windows on Windows. `/usr/local/bin` and
+  `/opt/homebrew/bin` are not defaults: they are typically user-writable.
+  Group- or world-writable `[exec] path` entries are ignored. `./ls` or
+  `/tmp/x/ls` fall through to a stricter tier. Restrictive rules still
+  match by basename. The broker executes the trusted resolution of a bare
+  name and gives the child that trusted path as `PATH`.
 - Default allow rules are limited to metadata tools anywhere, and
   content-reading tools (`cat`, `head`, `tail`, `grep`, `rg`, `find`, `file`)
   only when the cwd and every path-like argument are inside a configured
@@ -171,16 +179,25 @@ normalises `.`/`..` lexically, compares component-wise, requires absolute
 paths for anything permissive, and resolves symlinks through the deepest
 existing ancestor. Not covered: components created (e.g. as symlinks)
 between the check and the write, hard links, case-insensitive filesystems
-(permissive checks fail safe; restrictive `path_prefix` rules may miss a
-differently-cased spelling), and symlinks followed by a tool while
-recursing (the deny lists block the common follow flags only).
+and symlinks followed by a tool while recursing (the deny lists block the
+common follow flags only). On Windows and macOS, path components are
+compared case-insensitively so a differently-cased `path_prefix` still
+matches.
 
 **Broker-executed children** are bounded by `[exec] timeout_secs` (process
-group killed on Unix; only the direct child on Windows) and
+group killed on Unix; job object killed on Windows) and
 `[exec] max_output_bytes`. Environment passthrough is restricted to names in
 `[exec] env_passthrough`; the request is narrowed before it is digested, so
 the summary names exactly the variables passed. Children still run as the
 daemon's user with its `HOME`.
+
+**Existing installs.** The daemon writes `policy.toml` only when the file
+is missing, so an install that already had the pre-hardening default would
+otherwise keep auto-allowing broker-run `git status`/`diff`/`log`/`show`/
+`fetch` and unconfined `cat`/`grep`/`rg`/`find`/`file`. On startup, an
+unmodified copy of that old default is replaced with the current default
+(backup: `policy.toml.pre-hardening`). A customised file is left in place
+and the daemon logs a warning for each remaining stale allow rule.
 
 ## What hook / MCP “advisory” mode does NOT protect against
 

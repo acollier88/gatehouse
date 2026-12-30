@@ -84,6 +84,27 @@ echo "== wildcard grants are refused"
 if "$bin/gate" grant "*" --for 60s >/dev/null 2>&1; then
   fail "gate grant '*' must be rejected"
 fi
+if "$bin/gate" grant "{git,sudo}" --for 60s >/dev/null 2>&1; then
+  fail "gate grant '{git,sudo}' must be rejected"
+fi
+
+echo "== a grant does not override advisory_only broker-run git"
+"$bin/gate" grant "git status*" --for 60s >/dev/null
+"$bin/gate" run -- git status >"$tmp/git-grant.out" 2>&1 &
+git_pid=$!
+found=""
+for _ in $(seq 50); do
+  if "$bin/gate" pending | grep -q 'git status'; then found=1; break; fi
+  sleep 0.1
+done
+[ -n "$found" ] || fail "granted git status should still ask, pending: $("$bin/gate" pending); out: $(cat "$tmp/git-grant.out")"
+digest="$("$bin/gate" pending | grep 'git status' | head -1 | sed 's/^\[\([0-9a-f]*\)\].*/\1/')"
+"$bin/gate" deny "$digest" >/dev/null
+set +e
+wait "$git_pid"
+code=$?
+set -e
+[ "$code" -eq 2 ] || fail "denied git status should exit 2, got $code"
 
 echo "== a planted ./ls in the cwd is not the allow rule's ls"
 mkdir -p "$tmp/evil"

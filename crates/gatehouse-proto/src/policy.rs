@@ -34,8 +34,9 @@ pub struct ExecPolicy {
     /// which may contain relative or user-writable entries. Entries must be
     /// absolute (`~/` is expanded); others are ignored.
     pub path: Vec<String>,
-    /// Wall-clock limit for one child. On expiry the child (and on Unix its
-    /// whole process group) is killed and the requester gets exit code 124.
+    /// Wall-clock limit for one child. On expiry the child and its
+    /// descendants (Unix process group, Windows job object) are killed and
+    /// the requester gets exit code 124.
     pub timeout_secs: u64,
     /// Combined stdout+stderr bytes streamed back per child. Further output
     /// is read and discarded (so the child does not block on a full pipe)
@@ -81,18 +82,54 @@ fn default_exec_path() -> Vec<String> {
     #[cfg(windows)]
     {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        vec![format!(r"{root}\System32"), root]
+        let mut p = vec![
+            format!(r"{root}\System32"),
+            format!(r"{root}\System32\WindowsPowerShell\v1.0"),
+            root,
+        ];
+        // Git for Windows ships the Unix tools the default allow rules name
+        // (`ls`, `cat`, `grep`, `find`, `git`, …). Only the machine-wide
+        // install under Program Files is listed: a per-user install lives in
+        // a directory the agent can write. Missing directories are ignored
+        // at lookup time.
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(key) {
+                p.push(format!(r"{pf}\Git\cmd"));
+                p.push(format!(r"{pf}\Git\bin"));
+                p.push(format!(r"{pf}\Git\usr\bin"));
+            }
+        }
+        p
     }
     #[cfg(not(windows))]
     {
-        let mut p: Vec<String> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"]
+        // System directories only. `/usr/local/bin` and `/opt/homebrew/bin`
+        // are typically writable by the logged-in user (and therefore by an
+        // unsandboxed agent), so listing them by default would let a planted
+        // `rg`/`git` be auto-allowed. Add them in policy if you accept that.
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
             .iter()
             .map(|s| s.to_string())
-            .collect();
-        if cfg!(target_os = "macos") {
-            p.push("/opt/homebrew/bin".into());
+            .collect()
+    }
+}
+
+/// True if `dir` exists and is group- or world-writable. Used to drop
+/// obviously unsafe `[exec] path` entries: anyone who can write the
+/// directory can plant a binary the allow tier would then execute.
+fn dir_is_group_or_world_writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(dir) {
+            Ok(m) if m.is_dir() => m.permissions().mode() & 0o022 != 0,
+            _ => false,
         }
-        p
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
     }
 }
 
@@ -223,13 +260,26 @@ impl Policy {
             .any(|w| contain::within_strict(path, &expand_tilde(w)))
     }
 
-    /// The trusted search path, absolute entries only.
+    /// The trusted search path, absolute entries only. Group- or
+    /// world-writable directories are dropped: they are not a trust boundary.
     pub fn exec_path(&self) -> Vec<PathBuf> {
         self.exec
             .path
             .iter()
             .map(|p| PathBuf::from(expand_tilde(p)))
             .filter(|p| p.is_absolute())
+            .filter(|p| !dir_is_group_or_world_writable(p))
+            .collect()
+    }
+
+    /// `[exec] path` entries that exist and can be written by a non-owner
+    /// (group- or world-writable). The daemon warns about these at startup.
+    pub fn writable_exec_path_entries(&self) -> Vec<PathBuf> {
+        self.exec
+            .path
+            .iter()
+            .map(|p| PathBuf::from(expand_tilde(p)))
+            .filter(|p| p.is_absolute() && dir_is_group_or_world_writable(p))
             .collect()
     }
 
@@ -377,10 +427,7 @@ impl Rule {
                         return false;
                     }
                 }
-                if self.args_in_workspace && !args_in_workspace(policy, cwd, args) {
-                    return false;
-                }
-                true
+                !(self.args_in_workspace && !args_in_workspace(policy, cwd, args))
             }
             Operation::FileWrite { path } => {
                 if self.has_exec_fields() || self.host_glob.is_some() {
@@ -482,6 +529,64 @@ pub fn expand_tilde(path: &str) -> String {
 }
 
 pub const DEFAULT_POLICY: &str = include_str!("../default_policy.toml");
+
+/// The default policy shipped before the allow-tier hardening. Existing
+/// installs that never edited `policy.toml` still have this file; the daemon
+/// replaces it with [`DEFAULT_POLICY`] on startup (keeping a backup).
+pub const PRE_HARDENING_DEFAULT_POLICY: &str = include_str!("../pre_hardening_default_policy.toml");
+
+/// Compare policy files ignoring CRLF vs LF and a trailing newline, so an
+/// unmodified shipped default is recognised on every platform.
+pub fn policy_text_equivalent(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.replace("\r\n", "\n").trim_end().to_string()
+    }
+    norm(a) == norm(b)
+}
+
+/// True if `text` is the unmodified pre-hardening default policy.
+pub fn is_pre_hardening_default(text: &str) -> bool {
+    policy_text_equivalent(text, PRE_HARDENING_DEFAULT_POLICY)
+}
+
+/// Human-readable warnings for a loaded policy that still has the
+/// pre-hardening allow-tier holes (unconfined file readers, broker-run git).
+/// Empty if the policy looks like the current defaults or a deliberate
+/// customisation that does not re-open those holes.
+pub fn stale_allow_rule_warnings(policy: &Policy) -> Vec<String> {
+    let mut out = Vec::new();
+    const READERS: &[&str] = &["cat", "head", "tail", "grep", "rg", "find", "file"];
+    for rule in &policy.rules {
+        if rule.tier != crate::Tier::Allow {
+            continue;
+        }
+        let Some(names) = &rule.argv0 else {
+            continue;
+        };
+        if names.iter().any(|n| n == "git") && !rule.advisory_only {
+            out.push(format!(
+                "allow rule {:?} auto-allows broker-executed git; git runs programs \
+                 named in the repository config, so this rule should be advisory_only \
+                 (or removed)",
+                rule.name
+            ));
+        }
+        if names.iter().any(|n| READERS.contains(&n.as_str())) && !rule.args_in_workspace {
+            out.push(format!(
+                "allow rule {:?} auto-allows file-reading tools ({}) without \
+                 args_in_workspace, so they can read any path",
+                rule.name,
+                names
+                    .iter()
+                    .filter(|n| READERS.contains(&n.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -1041,6 +1146,63 @@ mod tests {
         assert_eq!(p.exec.max_output_bytes, 100);
         assert_eq!(p.exec.env_passthrough, vec!["RUST_LOG".to_string()]);
         assert!(!p.exec.path.is_empty(), "unset fields keep their defaults");
+    }
+
+    #[test]
+    fn default_exec_path_excludes_user_writable_prefixes() {
+        let p = default_policy();
+        let path = p.exec_path();
+        assert!(!path.is_empty());
+        for banned in ["/usr/local/bin", "/opt/homebrew/bin"] {
+            assert!(
+                !path.iter().any(|d| d == Path::new(banned)),
+                "default trusted path must not include {banned}: {path:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert!(path
+                .iter()
+                .any(|d| d == Path::new("/usr/bin") || d == Path::new("/bin")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                path.iter().any(|d| d
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("system32")),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_exec_path_entries_are_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let trusted = tempdir("ww");
+        plant_executable(&trusted, "frob");
+        std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut p = default_policy();
+        p.exec.path = vec![trusted.to_string_lossy().into_owned()];
+        assert!(p.exec_path().is_empty());
+        assert_eq!(p.resolve_program("frob", "/"), None);
+        assert_eq!(p.writable_exec_path_entries().len(), 1);
+    }
+
+    #[test]
+    fn pre_hardening_default_is_recognised_and_warned() {
+        assert!(is_pre_hardening_default(PRE_HARDENING_DEFAULT_POLICY));
+        assert!(!is_pre_hardening_default(DEFAULT_POLICY));
+        let old: Policy = toml::from_str(PRE_HARDENING_DEFAULT_POLICY).unwrap();
+        let warnings = stale_allow_rule_warnings(&old);
+        assert!(warnings.iter().any(|w| w.contains("git")), "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("file-reading")),
+            "{warnings:?}"
+        );
+        assert!(stale_allow_rule_warnings(&default_policy()).is_empty());
     }
 
     #[test]

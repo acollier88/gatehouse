@@ -44,9 +44,10 @@ jobs:
           bin=target/debug
           if [ -f target/debug/gatehoused.exe ]; then bin=target/debug; EXT=.exe; else EXT=; fi
           if [ -n "$EXT" ]; then
-            # Windows: the broker resolves bare names only in the trusted
-            # [exec] path (default System32), and `echo` there is a cmd
-            # builtin. Point the smoke's policy at Git Bash's echo.exe.
+            # Windows: keep the smoke independent of whether Git for
+            # Windows landed on the default trusted path; `echo` in
+            # System32 is a cmd builtin. Point the policy at Git Bash's
+            # echo.exe.
             echo_dir="$(cygpath -w "$(dirname "$(type -P echo)")")"
             { cat crates/gatehouse-proto/default_policy.toml
               printf "\n[exec]\npath = ['%s']\n" "$echo_dir"

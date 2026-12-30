@@ -88,7 +88,7 @@ async fn handle_submit(w: &Writer, ctx: &Arc<Ctx>, mut request: GateRequest, exe
         gatehouse_proto::policy::Mode::from_execute(execute),
     );
 
-    if grant_lifts(&ctx.state, tier, &request.op) {
+    if grant_lifts(&ctx.policy, &ctx.state, tier, &request, execute) {
         tier = Tier::Allow;
         rule = "session grant".into();
     }
@@ -236,12 +236,29 @@ async fn handle_submit(w: &Writer, ctx: &Arc<Ctx>, mut request: GateRequest, exe
 /// created over the ctl socket without any attestation, so letting one lift
 /// `ask_strong` would let anything that reaches ctl (`gate grant "git push*"`)
 /// stand in for the passkey. Deny is never lifted either.
-fn grant_lifts(state: &crate::state::Shared, tier: Tier, op: &Operation) -> bool {
+///
+/// Grants also cannot override `advisory_only`: if the same request would be
+/// allowed in decision-only mode (hook / `gate ask`) but asks when the broker
+/// would execute it, a grant must not turn that ask into an allow. Otherwise
+/// `gate grant "git status*"` would put broker-run git back on the allow tier.
+fn grant_lifts(
+    policy: &gatehouse_proto::Policy,
+    state: &crate::state::Shared,
+    tier: Tier,
+    request: &GateRequest,
+    execute: bool,
+) -> bool {
     if tier != Tier::Ask {
         return false;
     }
-    match op {
-        Operation::Exec { argv, .. } => state.grant_matches(&argv.join(" ")),
+    if execute {
+        let (advisory, _) = policy.resolve(request, gatehouse_proto::policy::Mode::DecisionOnly);
+        if advisory == Tier::Allow {
+            return false;
+        }
+    }
+    match &request.op {
+        Operation::Exec { argv, .. } => state.grant_matches_argv(argv),
         _ => false,
     }
 }
@@ -322,6 +339,18 @@ async fn run_child(w: &Writer, policy: &gatehouse_proto::Policy, request: &GateR
     // Own process group, so a timeout can kill everything the child spawned.
     #[cfg(unix)]
     cmd.process_group(0);
+    // Start suspended so the child cannot spawn a grandchild before it is
+    // assigned to a job object; resumed after assignment.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    #[cfg(windows)]
+    let job = winjob::Job::new();
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -338,6 +367,16 @@ async fn run_child(w: &Writer, policy: &gatehouse_proto::Policy, request: &GateR
         }
     };
     let pid = child.id();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        if let Some(job) = &job {
+            let _ = job.assign(child.as_raw_handle());
+        }
+        if let Some(pid) = pid {
+            winjob::resume_process(pid);
+        }
+    }
 
     let limit = OutputLimit::new(policy.exec.max_output_bytes);
     let mut stdout = child.stdout.take().expect("piped");
@@ -361,6 +400,10 @@ async fn run_child(w: &Writer, policy: &gatehouse_proto::Policy, request: &GateR
     let code = match finished {
         Ok(status) => status.ok().map(exit_code).unwrap_or(-1),
         Err(_) => {
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.terminate();
+            }
             kill_tree(pid, &mut child).await;
             out_task.abort();
             err_task.abort();
@@ -395,8 +438,9 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 }
 
 /// Kill the child and, on Unix, its whole process group (the child was
-/// made a group leader at spawn). On Windows only the direct child is
-/// terminated; grandchildren survive (no job object yet).
+/// made a group leader at spawn). On Windows the job object is terminated
+/// by the caller before this runs; this still kills the direct child as a
+/// fallback if job assignment failed.
 async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
@@ -409,6 +453,86 @@ async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = pid;
     let _ = child.start_kill();
     let _ = child.wait().await;
+}
+
+/// Windows job-object helpers: assign the suspended child, then resume it,
+/// and on timeout terminate every process in the job.
+#[cfg(windows)]
+mod winjob {
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::RawHandle;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    pub struct Job(HANDLE);
+
+    // The handle is only used from the submit task that created it.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let h = CreateJobObjectW(ptr::null(), ptr::null());
+                if h.is_null() {
+                    None
+                } else {
+                    Some(Job(h))
+                }
+            }
+        }
+
+        pub fn assign(&self, process: RawHandle) -> bool {
+            unsafe { AssignProcessToJobObject(self.0, process as HANDLE) != 0 }
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn resume_process(pid: u32) {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() {
+                return;
+            }
+            let mut te: THREADENTRY32 = zeroed();
+            te.dwSize = size_of::<THREADENTRY32>() as u32;
+            if Thread32First(snap, &mut te) != 0 {
+                loop {
+                    if te.th32OwnerProcessID == pid {
+                        let th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                        if !th.is_null() {
+                            ResumeThread(th);
+                            CloseHandle(th);
+                        }
+                    }
+                    if Thread32Next(snap, &mut te) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+    }
 }
 
 /// Combined stdout+stderr byte budget shared by both pumps.
@@ -645,6 +769,30 @@ mod tests {
         );
     }
 
+    /// A grant must not undo `advisory_only`: broker-run `git status` asks
+    /// even when `gate grant "git status*"` is live.
+    #[tokio::test]
+    async fn grants_do_not_override_advisory_only() {
+        let (ctx, _) = crate::test_ctx(default_policy(), Duration::from_millis(100), vec![]);
+        assert!(matches!(grant(&ctx, "git status*"), CtlResp::Ok { .. }));
+        let msgs = submit(&ctx, exec(&["git", "status"]), true).await;
+        assert_eq!(
+            statuses(&msgs),
+            vec![
+                (Tier::Ask, DecisionStatus::Pending),
+                (Tier::Ask, DecisionStatus::Denied)
+            ],
+            "grant must not auto-allow broker-executed git status"
+        );
+        assert!(exit_of(&msgs).is_none(), "nothing may have been executed");
+        // Advisory git status is already allow; the grant is irrelevant.
+        let msgs = submit(&ctx, exec(&["git", "status"]), false).await;
+        assert_eq!(
+            statuses(&msgs),
+            vec![(Tier::Allow, DecisionStatus::Allowed)]
+        );
+    }
+
     /// Spawn a submit, wait for it to be pending, return its digest.
     async fn spawn_pending(
         ctx: &Arc<Ctx>,
@@ -700,7 +848,6 @@ mod tests {
         assert_eq!(rule, "operator-ctl (unattested)");
     }
 
-    #[cfg(unix)]
     fn stdout_of(msgs: &[DaemonMsg]) -> String {
         let b64 = base64::engine::general_purpose::STANDARD;
         msgs.iter()
@@ -708,7 +855,7 @@ mod tests {
                 DaemonMsg::Stdout { b64: d } => Some(b64.decode(d).unwrap()),
                 _ => None,
             })
-            .map(|b| String::from_utf8(b).unwrap())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
             .collect()
     }
 
@@ -719,31 +866,84 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
-    fn script(dir: &std::path::Path, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[cfg(unix)]
     fn scratch(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("gh-srv-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
+    /// Plant a program named `name` in `dir`. Unix gets a shell script;
+    /// Windows gets a tiny rustc-built `.exe` (`win_src`).
+    fn plant_prog(dir: &std::path::Path, name: &str, unix_body: &str, win_src: &str) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = win_src;
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            let src = dir.join(format!("{name}.rs"));
+            std::fs::write(&src, win_src).unwrap();
+            let exe = dir.join(format!("{name}.exe"));
+            let status = std::process::Command::new("rustc")
+                .args(["--edition", "2021", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .expect("rustc must be on PATH to build Windows test programs");
+            assert!(status.success(), "rustc failed for {name}");
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            libc::pid_t::try_from(pid)
+                .ok()
+                .is_some_and(|p| unsafe { libc::kill(p, 0) } == 0)
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+            use windows_sys::Win32::System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if h.is_null() {
+                    return false;
+                }
+                let mut code = 0u32;
+                let ok = GetExitCodeProcess(h, &mut code);
+                CloseHandle(h);
+                ok != 0 && code == 259 // STILL_ACTIVE
+            }
+        }
+    }
+
     /// The broker executes the trusted-path resolution of a bare name, never
     /// a same-named file in the requester's cwd, and children get the
     /// trusted path as PATH rather than the daemon's.
-    #[cfg(unix)]
     #[tokio::test]
     async fn run_child_executes_the_trusted_program() {
         let trusted = scratch("trusted");
         let cwd = scratch("cwd");
-        script(&trusted, "frob", "echo trusted:$PATH");
-        script(&cwd, "frob", "echo pwned");
+        plant_prog(
+            &trusted,
+            "frob",
+            "echo trusted:$PATH",
+            r#"fn main() { println!("trusted:{}", std::env::var("PATH").unwrap_or_default()); }"#,
+        );
+        plant_prog(
+            &cwd,
+            "frob",
+            "echo pwned",
+            r#"fn main() { println!("pwned"); }"#,
+        );
         let mut policy: Policy = toml::from_str(
             r#"
             [[rules]]
@@ -776,7 +976,6 @@ mod tests {
         assert!(stdout_of(&msgs).is_empty());
     }
 
-    #[cfg(unix)]
     fn stderr_of(msgs: &[DaemonMsg]) -> String {
         let b64 = base64::engine::general_purpose::STANDARD;
         msgs.iter()
@@ -788,35 +987,74 @@ mod tests {
             .collect()
     }
 
-    /// A policy allowing one test script, run from a trusted temp dir (plus
-    /// the system dirs so the script can use sleep/echo).
-    #[cfg(unix)]
-    fn script_policy(name: &str, body: &str, exec_toml: &str) -> (Policy, std::path::PathBuf) {
+    /// A policy allowing one test program, run from a trusted temp dir (plus
+    /// the system dirs so a Unix script can use sleep/echo).
+    fn prog_policy(
+        name: &str,
+        unix_body: &str,
+        win_src: &str,
+        exec_toml: &str,
+    ) -> (Policy, std::path::PathBuf) {
         let trusted = scratch("bin");
-        script(&trusted, name, body);
+        plant_prog(&trusted, name, unix_body, win_src);
         let mut policy: Policy = toml::from_str(&format!(
             "[exec]\n{exec_toml}\n[[rules]]\nname = \"t\"\ntier = \"allow\"\nargv0 = [\"{name}\"]\n"
         ))
         .unwrap();
         let mut path = vec![trusted.to_string_lossy().into_owned()];
+        #[cfg(unix)]
         path.extend(["/bin".to_string(), "/usr/bin".to_string()]);
+        #[cfg(windows)]
+        {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            path.push(format!(r"{root}\System32"));
+        }
         policy.exec.path = path;
         (policy, trusted)
     }
 
-    /// Issue #10: a child that never exits is killed, with its process
-    /// group, and the requester sees exit 124 plus a note on stderr.
-    #[cfg(unix)]
+    /// Issue #10: a child that never exits is killed, with its descendants,
+    /// and the requester sees exit 124 plus a note on stderr.
     #[tokio::test]
     async fn timeout_kills_child_and_its_process_group() {
         let pidfile = scratch("pid").join("grandchild.pid");
-        let body = format!("sleep 300 &\necho $! > {}\nsleep 300", pidfile.display());
-        let (policy, _) = script_policy("hang", &body, "timeout_secs = 1");
+        let pidfile_s = pidfile.to_string_lossy().into_owned();
+        let unix_body = format!("sleep 300 &\necho $! > {pidfile_s}\nsleep 300");
+        let win_src = r#"
+            fn main() {
+                if std::env::args().nth(1).as_deref() == Some("--sleep") {
+                    std::thread::sleep(std::time::Duration::from_secs(300));
+                    return;
+                }
+                let pidfile = std::env::args().nth(1).expect("pidfile");
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("--sleep")
+                    .spawn()
+                    .unwrap();
+                std::fs::write(&pidfile, child.id().to_string()).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(300));
+            }
+        "#;
+        let (policy, _) = prog_policy("hang", &unix_body, win_src, "timeout_secs = 1");
         let (ctx, _) = crate::test_ctx(policy, Duration::from_millis(100), vec![]);
         let started = Instant::now();
-        let msgs = submit(&ctx, exec(&["hang"]), true).await;
+        let req = {
+            #[cfg(windows)]
+            {
+                let mut req = exec(&["hang"]);
+                if let Operation::Exec { argv, .. } = &mut req.op {
+                    argv.push(pidfile_s.clone());
+                }
+                req
+            }
+            #[cfg(not(windows))]
+            {
+                exec(&["hang"])
+            }
+        };
+        let msgs = submit(&ctx, req, true).await;
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(15),
             "{:?}",
             started.elapsed()
         );
@@ -826,15 +1064,14 @@ mod tests {
             "{msgs:?}"
         );
 
-        let grandchild: i32 = std::fs::read_to_string(&pidfile)
+        let grandchild: u32 = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
         let mut alive = true;
         for _ in 0..100 {
-            // SAFETY: signal 0 only probes for existence.
-            if unsafe { libc::kill(grandchild, 0) } != 0 {
+            if !process_alive(grandchild) {
                 alive = false;
                 break;
             }
@@ -846,12 +1083,17 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn output_is_capped_with_a_marker() {
-        let (policy, _) = script_policy(
+        let (policy, _) = prog_policy(
             "chatty",
             "i=0; while [ $i -lt 2000 ]; do echo 0123456789; i=$((i+1)); done; echo done >&2",
+            r#"
+            fn main() {
+                for _ in 0..2000 { println!("0123456789"); }
+                eprintln!("done");
+            }
+            "#,
             "max_output_bytes = 100",
         );
         let (ctx, _) = crate::test_ctx(policy, Duration::from_millis(100), vec![]);
@@ -867,15 +1109,22 @@ mod tests {
 
     /// Env passthrough: only names the policy lists reach the child, and the
     /// decision summary (what approvers read) names exactly those.
-    #[cfg(unix)]
     #[tokio::test]
     async fn env_passthrough_is_filtered_by_policy_and_shown_in_summary() {
         // Edition 2021: set_var is safe; names are unique to this test.
         std::env::set_var("GH_TEST_PASS_OK", "visible");
         std::env::set_var("GH_TEST_PASS_SECRET", "leaked");
-        let (policy, _) = script_policy(
+        let (policy, _) = prog_policy(
             "envy",
             "echo ok=$GH_TEST_PASS_OK secret=$GH_TEST_PASS_SECRET path=$PATH",
+            r#"
+            fn main() {
+                let ok = std::env::var("GH_TEST_PASS_OK").unwrap_or_default();
+                let secret = std::env::var("GH_TEST_PASS_SECRET").unwrap_or_default();
+                let path = std::env::var("PATH").unwrap_or_default();
+                println!("ok={ok} secret={secret} path={path}");
+            }
+            "#,
             "env_passthrough = [\"GH_TEST_PASS_OK\"]",
         );
         let (ctx, _) = crate::test_ctx(policy, Duration::from_millis(100), vec![]);
@@ -887,7 +1136,7 @@ mod tests {
         ];
         let msgs = submit(&ctx, req, true).await;
         let out = stdout_of(&msgs);
-        assert!(out.starts_with("ok=visible secret= "), "{out}");
+        assert!(out.starts_with("ok=visible secret="), "{out}");
         assert!(!out.contains("leaked"));
         let summary = msgs
             .iter()

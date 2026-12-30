@@ -27,14 +27,23 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// True if a live session grant covers the joined argv.
-    pub fn grant_matches(&self, argv_joined: &str) -> bool {
+    /// True if a live session grant covers `argv`.
+    ///
+    /// Matching is on the arguments joined with spaces, same as policy
+    /// `args_glob`. If any argument contains whitespace the joined form is
+    /// ambiguous (`["git", "status --porcelain"]` vs `git status *`), so
+    /// the grant does not match.
+    pub fn grant_matches_argv(&self, argv: &[String]) -> bool {
+        if argv.is_empty() || argv.iter().any(|a| a.chars().any(char::is_whitespace)) {
+            return false;
+        }
+        let joined = argv.join(" ");
         let mut grants = self.grants.lock().unwrap();
         let now = Instant::now();
         grants.retain(|g| g.expires > now);
         grants.iter().any(|g| {
             glob::Pattern::new(&g.argv_glob)
-                .map(|p| p.matches(argv_joined))
+                .map(|p| p.matches(&joined))
                 .unwrap_or(false)
         })
     }
@@ -123,7 +132,7 @@ pub fn validate_grant_glob(argv_glob: &str) -> Result<(), String> {
     let Some(program) = argv_glob.split_whitespace().next() else {
         return Err("grant glob is empty".into());
     };
-    if program.contains(['*', '?', '[', ']']) {
+    if program.contains(['*', '?', '[', ']', '{', '}']) {
         return Err(format!(
             "grant glob `{argv_glob}` is too broad: it must start with a literal \
              program name, e.g. `npm install*` or `cargo *`"
@@ -141,7 +150,20 @@ mod tests {
     #[test]
     fn overly_broad_grants_are_rejected() {
         for g in [
-            "", "   ", "*", "* *", "**", "?*", "*  *", "[a-z]*", "n*", "*sh -c*", "\t*\t",
+            "",
+            "   ",
+            "*",
+            "* *",
+            "**",
+            "?*",
+            "*  *",
+            "[a-z]*",
+            "n*",
+            "*sh -c*",
+            "\t*\t",
+            "{git,sudo}",
+            "{git,sudo} *",
+            "git{status,push}",
         ] {
             assert!(validate_grant_glob(g).is_err(), "{g:?} must be rejected");
         }
@@ -165,6 +187,17 @@ mod tests {
         let s = Shared::default();
         assert!(s.add_grant("*".into(), Duration::from_secs(60)).is_err());
         assert!(s.grant_snapshot().is_empty());
-        assert!(!s.grant_matches("git push origin main"));
+        assert!(!s.grant_matches_argv(&["git".into(), "push".into()]));
+    }
+
+    #[test]
+    fn grant_does_not_match_an_argument_containing_spaces() {
+        let s = Shared::default();
+        s.add_grant("git status*".into(), Duration::from_secs(60))
+            .unwrap();
+        assert!(s.grant_matches_argv(&["git".into(), "status".into()]));
+        assert!(s.grant_matches_argv(&["git".into(), "status".into(), "--porcelain".into()]));
+        // One argument that looks like two after joining must not match.
+        assert!(!s.grant_matches_argv(&["git".into(), "status --porcelain".into()]));
     }
 }
