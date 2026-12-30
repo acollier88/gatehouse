@@ -343,7 +343,6 @@ async fn run_child(w: &Writer, policy: &gatehouse_proto::Policy, request: &GateR
     // assigned to a job object; resumed after assignment.
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);
@@ -369,9 +368,8 @@ async fn run_child(w: &Writer, policy: &gatehouse_proto::Policy, request: &GateR
     let pid = child.id();
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        if let Some(job) = &job {
-            let _ = job.assign(child.as_raw_handle());
+        if let (Some(job), Some(handle)) = (&job, child.raw_handle()) {
+            let _ = job.assign(handle);
         }
         if let Some(pid) = pid {
             winjob::resume_process(pid);
