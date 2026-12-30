@@ -42,6 +42,11 @@ cargo install --path crates/gate
 # ensure ~/.cargo/bin is on PATH
 ```
 
+If you already have a `policy.toml` from before the allow-tier hardening,
+read [CHANGELOG.md](CHANGELOG.md): an unmodified old default is migrated
+on daemon startup; a customised file is kept and stale allow rules are
+warned about.
+
 ## Approval channels (pick one)
 
 Passkeys are bound to a **relying-party ID** (hostname). Mac Touch ID and phone

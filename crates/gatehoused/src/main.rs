@@ -159,8 +159,7 @@ pub struct PendingWake {
 
 impl Ctx {
     pub fn passkeys_enrolled(&self) -> bool {
-        !self.passkeys.lock().unwrap().is_empty()
-            || !self.phone_passkeys.lock().unwrap().is_empty()
+        !self.passkeys.lock().unwrap().is_empty() || !self.phone_passkeys.lock().unwrap().is_empty()
     }
 
     /// Prefer the phone relay URL when available; else localhost page.
@@ -209,6 +208,33 @@ impl Ctx {
             warn!("audit write failed: {e}");
         }
     }
+}
+
+/// A daemon context for unit tests: no listeners, audit log in a fresh temp
+/// dir (returned so tests can read it back).
+#[cfg(test)]
+pub fn test_ctx(
+    policy: Policy,
+    approval_timeout: Duration,
+    passkeys: Vec<Passkey>,
+) -> (Arc<Ctx>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("gatehouse-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let audit_path = dir.join("audit.jsonl");
+    let ctx = Arc::new(Ctx {
+        policy,
+        state: Shared::default(),
+        approval_timeout,
+        passkeys: Mutex::new(passkeys),
+        phone_passkeys: Mutex::new(vec![]),
+        http: OnceLock::new(),
+        phone_url: OnceLock::new(),
+        enroll_codes: enroll::EnrollCodes::default(),
+        auto_open: false,
+        audit: Mutex::new(Audit::open(&audit_path).unwrap()),
+        pending_wake: tokio::sync::broadcast::channel(8).0,
+    });
+    (ctx, audit_path)
 }
 
 #[tokio::main]
@@ -299,14 +325,46 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run_daemon(args: Args) -> anyhow::Result<()> {
-    let policy_path = paths::policy_path();
+/// Write the current default if none exists. If the on-disk file is the
+/// unmodified pre-hardening default, replace it (keeping a backup) so
+/// existing installs pick up the tightened allow rules. Customised files
+/// are left alone; stale allow-tier holes are warned about instead.
+fn load_or_install_policy(policy_path: &std::path::Path) -> anyhow::Result<Policy> {
     if !policy_path.exists() {
         std::fs::create_dir_all(policy_path.parent().unwrap())?;
-        std::fs::write(&policy_path, policy::DEFAULT_POLICY)?;
+        std::fs::write(policy_path, policy::DEFAULT_POLICY)?;
         info!("wrote default policy to {}", policy_path.display());
+    } else {
+        let text = std::fs::read_to_string(policy_path)?;
+        if policy::is_pre_hardening_default(&text) {
+            let bak = policy_path.with_file_name("policy.toml.pre-hardening");
+            std::fs::write(&bak, text.as_bytes())?;
+            std::fs::write(policy_path, policy::DEFAULT_POLICY)?;
+            warn!(
+                "replaced unmodified pre-hardening policy at {} with the current \
+                 default (backup {}); broker-run git now asks and file readers \
+                 are confined to the workspace",
+                policy_path.display(),
+                bak.display()
+            );
+        }
     }
-    let policy = Policy::load(&policy_path)?;
+    let policy = Policy::load(policy_path)?;
+    for w in policy::stale_allow_rule_warnings(&policy) {
+        warn!("policy {}: {w}", policy_path.display());
+    }
+    for p in policy.writable_exec_path_entries() {
+        warn!(
+            "policy [exec] path {} is group- or world-writable and will be ignored",
+            p.display()
+        );
+    }
+    Ok(policy)
+}
+
+async fn run_daemon(args: Args) -> anyhow::Result<()> {
+    let policy_path = paths::policy_path();
+    let policy = load_or_install_policy(&policy_path)?;
     info!(
         "policy loaded: {} rules, default tier {}",
         policy.rules.len(),
@@ -370,4 +428,69 @@ async fn run_daemon(args: Args) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(paths::http_info_path());
     ipc::cleanup(&agent_ep, &ctl_ep);
     Ok(())
+}
+
+#[cfg(test)]
+mod policy_install_tests {
+    use super::*;
+
+    fn scratch_policy() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gh-pol-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("policy.toml")
+    }
+
+    #[test]
+    fn missing_policy_gets_the_current_default() {
+        let path = scratch_policy();
+        let p = load_or_install_policy(&path).unwrap();
+        assert!(path.exists());
+        assert!(policy::stale_allow_rule_warnings(&p).is_empty());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(policy::policy_text_equivalent(
+            &text,
+            policy::DEFAULT_POLICY
+        ));
+    }
+
+    #[test]
+    fn unmodified_pre_hardening_default_is_migrated() {
+        let path = scratch_policy();
+        std::fs::write(&path, policy::PRE_HARDENING_DEFAULT_POLICY).unwrap();
+        let p = load_or_install_policy(&path).unwrap();
+        assert!(policy::stale_allow_rule_warnings(&p).is_empty());
+        let bak = path.with_file_name("policy.toml.pre-hardening");
+        assert!(bak.exists());
+        let bak_text = std::fs::read_to_string(&bak).unwrap();
+        assert!(policy::is_pre_hardening_default(&bak_text));
+        // Broker-run git asks under the migrated policy.
+        let req = gatehouse_proto::GateRequest {
+            harness: "t".into(),
+            session_id: "s".into(),
+            env_allowlist: vec![],
+            op: gatehouse_proto::Operation::Exec {
+                argv: vec!["git".into(), "status".into()],
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            },
+        };
+        assert_eq!(
+            p.resolve(&req, gatehouse_proto::policy::Mode::BrokerExecutes)
+                .0,
+            gatehouse_proto::Tier::Ask
+        );
+    }
+
+    #[test]
+    fn customised_stale_policy_is_kept_and_warned() {
+        let path = scratch_policy();
+        let custom = format!(
+            "{}\n# operator comment\n",
+            policy::PRE_HARDENING_DEFAULT_POLICY
+        );
+        std::fs::write(&path, &custom).unwrap();
+        let p = load_or_install_policy(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+        assert!(!policy::stale_allow_rule_warnings(&p).is_empty());
+        assert!(!path.with_file_name("policy.toml.pre-hardening").exists());
+    }
 }
